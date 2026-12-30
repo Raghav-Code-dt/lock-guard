@@ -17,9 +17,10 @@ func main() {
 	repoDir := flag.String("repo", ".", "Path to repository root")
 	filesFlag := flag.String("files", "", "Comma-separated SQL file paths to analyze (bypasses git diff)")
 	strictWarnings := flag.Bool("strict-warnings", false, "Fail on WARN-level findings as well as ERROR")
+	staticOnly := flag.Bool("static-only", false, "Skip live ephemeral PostgreSQL verification and run static rules only")
 	flag.Parse()
 
-	code := run(*repoDir, *baseRef, parseFilesFlag(*filesFlag, flag.Args()), *strictWarnings, os.Stdout, os.Stderr)
+	code := run(*repoDir, *baseRef, parseFilesFlag(*filesFlag, flag.Args()), *strictWarnings, *staticOnly, os.Stdout, os.Stderr)
 	os.Exit(code)
 }
 
@@ -42,20 +43,21 @@ func parseFilesFlag(filesFlag string, args []string) []string {
 	return files
 }
 
-func run(repoDir, baseRef string, explicitFiles []string, strictWarnings bool, stdout, stderr io.Writer) int {
+func run(repoDir, baseRef string, explicitFiles []string, strictWarnings, staticOnly bool, stdout, stderr io.Writer) int {
 	absRepo, err := filepath.Abs(repoDir)
 	if err != nil {
 		fmt.Fprintf(stderr, "lockguard: failed to resolve repo directory %q: %v\n", repoDir, err)
 		return 1
 	}
 
+	resolvedBase := resolveBaseRef(absRepo, baseRef)
 	var files []string
 	if len(explicitFiles) > 0 {
 		for _, f := range explicitFiles {
 			files = append(files, toSlashClean(f))
 		}
 	} else {
-		files, err = discoverChangedSQLFiles(absRepo, baseRef)
+		files, err = discoverChangedSQLFiles(absRepo, resolvedBase)
 		if err != nil {
 			fmt.Fprintf(stderr, "lockguard: warning: git diff discovery failed (%v); treating as no SQL changes.\n", err)
 			fmt.Fprintln(stdout, "Lock Guard: no SQL migrations changed; passing.")
@@ -69,6 +71,38 @@ func run(repoDir, baseRef string, explicitFiles []string, strictWarnings bool, s
 	}
 
 	sort.Strings(files)
+
+	// Layer 1: Try booting ephemeral PostgreSQL and replaying baseline migrations.
+	// If unavailable or baseline replay fails, degrade cleanly to Layer 2 static analysis.
+	var pg *EphemeralPG
+	if !staticOnly {
+		pg, err = StartEphemeralPG()
+		if err != nil {
+			fmt.Fprintf(stderr, "lockguard: note: live PostgreSQL verification unavailable (%v); falling back to static DDL analysis.\n", err)
+		} else {
+			defer pg.Close()
+			changedSet := make(map[string]bool, len(files))
+			for _, f := range files {
+				changedSet[f] = true
+			}
+			baselineFiles, bErr := ListBaselineSQLFiles(absRepo, resolvedBase, changedSet)
+			if bErr != nil {
+				fmt.Fprintf(stderr, "lockguard: note: could not list baseline migrations (%v); falling back to static DDL analysis.\n", bErr)
+				pg.Close()
+				pg = nil
+			} else if len(baselineFiles) > 0 {
+				if rErr := ReplayBaseline(pg, absRepo, resolvedBase, baselineFiles); rErr != nil {
+					fmt.Fprintf(stderr, "lockguard: note: baseline replay failed (%v); falling back to static DDL analysis.\n", rErr)
+					pg.Close()
+					pg = nil
+				} else {
+					fmt.Fprintf(stdout, "Lock Guard: live PostgreSQL ready (%d baseline migration(s) replayed).\n", len(baselineFiles))
+				}
+			} else {
+				fmt.Fprintln(stdout, "Lock Guard: live PostgreSQL ready (no prior baseline migrations).")
+			}
+		}
+	}
 
 	var allFindings []Finding
 	for _, relPath := range files {
@@ -86,11 +120,24 @@ func run(repoDir, baseRef string, explicitFiles []string, strictWarnings bool, s
 			return 1
 		}
 		stmts := ParseSQL(toSlashClean(relPath), string(data))
-		allFindings = append(allFindings, AnalyzeStatements(stmts)...)
+		for _, st := range stmts {
+			staticFindings := analyzeStatement(st)
+			if pg != nil {
+				res := InspectStatement(pg, st)
+				allFindings = append(allFindings, MergeFindings(st, staticFindings, res)...)
+			} else {
+				allFindings = append(allFindings, staticFindings...)
+			}
+		}
+	}
+
+	modeLabel := "static"
+	if pg != nil {
+		modeLabel = "live+static"
 	}
 
 	if len(allFindings) == 0 {
-		fmt.Fprintf(stdout, "Lock Guard: checked %d SQL file(s) — no blocking locks or rewrites detected.\n", len(files))
+		fmt.Fprintf(stdout, "Lock Guard (%s): checked %d SQL file(s) — no blocking locks or rewrites detected.\n", modeLabel, len(files))
 		return 0
 	}
 
@@ -106,7 +153,7 @@ func run(repoDir, baseRef string, explicitFiles []string, strictWarnings bool, s
 		fmt.Fprintln(stdout, formatRemediationBlock(f))
 	}
 
-	fmt.Fprintf(stdout, "Lock Guard: checked %d SQL file(s) — %d error(s), %d warning(s).\n", len(files), errorCount, warnCount)
+	fmt.Fprintf(stdout, "Lock Guard (%s): checked %d SQL file(s) — %d error(s), %d warning(s).\n", modeLabel, len(files), errorCount, warnCount)
 	if errorCount > 0 || (strictWarnings && warnCount > 0) {
 		return 1
 	}
