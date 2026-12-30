@@ -25,7 +25,7 @@ type EphemeralPG struct {
 	LogFile    string
 	DBName     string
 	User       string
-	switchUser string // Non-empty when invoked as root (UID 0) and delegating to postgres user
+	dropToID   *pgIdentity // Non-nil when invoked as root (UID 0) and dropping privileges natively
 	started    bool
 }
 
@@ -60,16 +60,20 @@ func StartEphemeralPG() (*EphemeralPG, error) {
 	}
 
 	// PostgreSQL refuses to run initdb/postgres as UID 0 (root).
+	// On Linux, drop privileges natively via SysProcAttr.Credential with zero external tools.
 	if os.Geteuid() == 0 {
-		helper, err := findUserSwitchHelper()
+		id, err := resolveNonRootPGIdentity()
 		if err != nil {
 			pg.cleanupDirs()
 			return nil, fmt.Errorf("running as root (UID 0) and cannot switch to non-root user for PostgreSQL: %w", err)
 		}
-		pg.switchUser = helper
-		if err := chownToPostgres(pg.DataDir, pg.SockDir); err != nil {
-			pg.cleanupDirs()
-			return nil, fmt.Errorf("running as root (UID 0) and failed to chown pg directories to postgres user: %w", err)
+		pg.dropToID = &id
+		pg.User = id.name
+		for _, dir := range []string{pg.DataDir, pg.SockDir} {
+			if err := os.Chown(dir, int(id.uid), int(id.gid)); err != nil {
+				pg.cleanupDirs()
+				return nil, fmt.Errorf("running as root (UID 0) and failed to chown %s to %s (%d:%d): %w", dir, id.name, id.uid, id.gid, err)
+			}
 		}
 	} else {
 		// When running unprivileged, connect as the current OS username.
@@ -212,53 +216,15 @@ func (pg *EphemeralPG) runAsPG(bin string, args ...string) (string, error) {
 }
 
 func (pg *EphemeralPG) buildCmd(bin string, args ...string) *exec.Cmd {
-	switch pg.switchUser {
-	case "su-exec":
-		fullArgs := append([]string{"postgres", bin}, args...)
-		return exec.Command("su-exec", fullArgs...)
-	case "runuser":
-		fullArgs := append([]string{"-u", "postgres", "--", bin}, args...)
-		return exec.Command("runuser", fullArgs...)
-	case "su":
-		parts := make([]string, 0, len(args)+1)
-		parts = append(parts, shellQuote(bin))
-		for _, a := range args {
-			parts = append(parts, shellQuote(a))
-		}
-		return exec.Command("su", "-s", "/bin/sh", "postgres", "-c", strings.Join(parts, " "))
-	default:
-		return exec.Command(bin, args...)
+	cmd := exec.Command(bin, args...)
+	if pg.dropToID != nil {
+		applyPGCredential(cmd, *pg.dropToID)
 	}
-}
-
-func findUserSwitchHelper() (string, error) {
-	// Ensure a "postgres" OS user exists before trying to switch to it.
-	if err := exec.Command("id", "postgres").Run(); err != nil {
-		return "", fmt.Errorf("postgres user does not exist: %w", err)
-	}
-	for _, helper := range []string{"su-exec", "runuser", "su"} {
-		if _, err := exec.LookPath(helper); err == nil {
-			return helper, nil
-		}
-	}
-	return "", fmt.Errorf("no su-exec, runuser, or su binary available in PATH")
-}
-
-func chownToPostgres(dirs ...string) error {
-	args := append([]string{"-R", "postgres:postgres"}, dirs...)
-	cmd := exec.Command("chown", args...)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	return cmd
 }
 
 func quoteIdent(ident string) string {
 	return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
-}
-
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func parseInt64Safe(s string) (int64, bool) {
