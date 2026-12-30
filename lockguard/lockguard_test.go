@@ -275,7 +275,7 @@ func TestRunGitDiffIntegration(t *testing.T) {
 	mustGit("commit", "-m", "docs only")
 
 	var out, errBuf bytes.Buffer
-	code := run(tmp, "main", nil, false, &out, &errBuf)
+	code := run(tmp, "main", nil, false, true, &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("expected exit 0 on non-SQL PR, got %d; stdout=%s stderr=%s", code, out.String(), errBuf.String())
 	}
@@ -292,7 +292,7 @@ func TestRunGitDiffIntegration(t *testing.T) {
 
 	out.Reset()
 	errBuf.Reset()
-	code = run(tmp, "main", nil, false, &out, &errBuf)
+	code = run(tmp, "main", nil, false, true, &out, &errBuf)
 	if code != 1 {
 		t.Fatalf("expected exit 1 on unsafe SQL PR, got %d; stdout=%s stderr=%s", code, out.String(), errBuf.String())
 	}
