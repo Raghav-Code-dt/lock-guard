@@ -102,8 +102,12 @@ func StartEphemeralPG() (*EphemeralPG, error) {
 		"start",
 	}
 	if out, err := pg.runAsPG("pg_ctl", startArgs...); err != nil {
+		logText := ""
+		if b, rErr := os.ReadFile(pg.LogFile); rErr == nil && len(b) > 0 {
+			logText = "\npostgres.log:\n" + strings.TrimSpace(string(b))
+		}
 		pg.cleanupDirs()
-		return nil, fmt.Errorf("pg_ctl start failed: %v\n%s", err, strings.TrimSpace(out))
+		return nil, fmt.Errorf("pg_ctl start failed: %v\n%s%s", err, strings.TrimSpace(out), logText)
 	}
 	pg.started = true
 
