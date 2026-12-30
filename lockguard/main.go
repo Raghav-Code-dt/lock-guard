@@ -75,10 +75,12 @@ func run(repoDir, baseRef string, explicitFiles []string, strictWarnings, static
 	// Layer 1: Try booting ephemeral PostgreSQL and replaying baseline migrations.
 	// If unavailable or baseline replay fails, degrade cleanly to Layer 2 static analysis.
 	var pg *EphemeralPG
-	if !staticOnly {
+	if staticOnly {
+		fmt.Fprintln(stdout, "Lock Guard mode: Layer 2 (Static Fallback) — reason: --static-only flag set")
+	} else {
 		pg, err = StartEphemeralPG()
 		if err != nil {
-			fmt.Fprintf(stderr, "lockguard: note: live PostgreSQL verification unavailable (%v); falling back to static DDL analysis.\n", err)
+			fmt.Fprintf(stdout, "Lock Guard mode: Layer 2 (Static Fallback) — reason: %v\n", err)
 		} else {
 			defer pg.Close()
 			changedSet := make(map[string]bool, len(files))
@@ -87,19 +89,19 @@ func run(repoDir, baseRef string, explicitFiles []string, strictWarnings, static
 			}
 			baselineFiles, bErr := ListBaselineSQLFiles(absRepo, resolvedBase, changedSet)
 			if bErr != nil {
-				fmt.Fprintf(stderr, "lockguard: note: could not list baseline migrations (%v); falling back to static DDL analysis.\n", bErr)
+				fmt.Fprintf(stdout, "Lock Guard mode: Layer 2 (Static Fallback) — reason: could not list baseline migrations (%v)\n", bErr)
 				pg.Close()
 				pg = nil
 			} else if len(baselineFiles) > 0 {
 				if rErr := ReplayBaseline(pg, absRepo, resolvedBase, baselineFiles); rErr != nil {
-					fmt.Fprintf(stderr, "lockguard: note: baseline replay failed (%v); falling back to static DDL analysis.\n", rErr)
+					fmt.Fprintf(stdout, "Lock Guard mode: Layer 2 (Static Fallback) — reason: baseline replay failed (%v)\n", rErr)
 					pg.Close()
 					pg = nil
 				} else {
-					fmt.Fprintf(stdout, "Lock Guard: live PostgreSQL ready (%d baseline migration(s) replayed).\n", len(baselineFiles))
+					fmt.Fprintf(stdout, "Lock Guard mode: Layer 1 (Live Postgres) — %d baseline migration(s) replayed\n", len(baselineFiles))
 				}
 			} else {
-				fmt.Fprintln(stdout, "Lock Guard: live PostgreSQL ready (no prior baseline migrations).")
+				fmt.Fprintln(stdout, "Lock Guard mode: Layer 1 (Live Postgres) — no prior baseline migrations")
 			}
 		}
 	}
