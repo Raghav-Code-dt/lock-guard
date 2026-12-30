@@ -93,21 +93,41 @@ func StartEphemeralPG() (*EphemeralPG, error) {
 	}
 
 	// Disable TCP networking completely and bind strictly to the local Unix socket dir.
-	opts := fmt.Sprintf("-c listen_addresses='' -c unix_socket_directories='%s' -c fsync=off -c synchronous_commit=off", pg.SockDir)
+	// Write directly to postgresql.conf to avoid argv/quote-parsing issues across platforms.
+	confPath := filepath.Join(pg.DataDir, "postgresql.conf")
+	confExtras := fmt.Sprintf("\n# Lock Guard ephemeral configuration\nlisten_addresses = ''\nunix_socket_directories = '%s'\nfsync = off\nsynchronous_commit = off\n",
+		strings.ReplaceAll(pg.SockDir, "'", "''"))
+	f, err := os.OpenFile(confPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		pg.cleanupDirs()
+		return nil, fmt.Errorf("open postgresql.conf: %w", err)
+	}
+	if _, err := f.WriteString(confExtras); err != nil {
+		_ = f.Close()
+		pg.cleanupDirs()
+		return nil, fmt.Errorf("write postgresql.conf: %w", err)
+	}
+	_ = f.Close()
+
 	startArgs := []string{
 		"-D", pg.DataDir,
 		"-l", pg.LogFile,
-		"-o", opts,
+		"-t", "15",
 		"-w",
 		"start",
 	}
-	if out, err := pg.runAsPG("pg_ctl", startArgs...); err != nil {
+	// Do NOT use CombinedOutput() for `pg_ctl start`: the spawned postgres daemon
+	// can inherit open stdout/stderr pipes and cause Go's Wait() to block forever.
+	startCmd := pg.buildCmd("pg_ctl", startArgs...)
+	startCmd.Stdout = nil
+	startCmd.Stderr = nil
+	if err := startCmd.Run(); err != nil {
 		logText := ""
 		if b, rErr := os.ReadFile(pg.LogFile); rErr == nil && len(b) > 0 {
 			logText = "\npostgres.log:\n" + strings.TrimSpace(string(b))
 		}
 		pg.cleanupDirs()
-		return nil, fmt.Errorf("pg_ctl start failed: %v\n%s%s", err, strings.TrimSpace(out), logText)
+		return nil, fmt.Errorf("pg_ctl start failed: %v%s", err, logText)
 	}
 	pg.started = true
 
