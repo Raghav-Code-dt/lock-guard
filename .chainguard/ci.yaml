@@ -22,3 +22,17 @@ checks:
       set -euo pipefail
       cd lockguard
       go run . --repo ..
+
+  lock-guard-tests:
+    description: >-
+      Temporary verification check running go test -v ./... inside the microVM
+      to verify TestLiveEphemeralPGInspection against real postgresql-17.
+    when:
+      changed:
+        - "**/*.sql"
+        - ".chainguard/**"
+        - "lockguard/**"
+    script: |
+      set -euo pipefail
+      cd lockguard
+      go test -v ./...
