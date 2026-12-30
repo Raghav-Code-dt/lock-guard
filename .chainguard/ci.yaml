@@ -25,11 +25,10 @@ checks:
 
   lock-guard-tests:
     description: >-
-      Temporary verification check running go test -v ./... inside the microVM
-      to verify TestLiveEphemeralPGInspection against real postgresql-17.
+      Runs unit and live ephemeral PostgreSQL integration tests whenever the
+      Lock Guard analyzer or check configuration changes.
     when:
       changed:
-        - "**/*.sql"
         - ".chainguard/**"
         - "lockguard/**"
     script: |
